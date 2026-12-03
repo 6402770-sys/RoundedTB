@@ -172,13 +172,36 @@ namespace RoundedTB
         // Extra space, in logical pixels, kept on each side of the measured app buttons
         private const int XamlAppListPadding = 4;
 
+        // Last good measurement of each taskbar (taskbar rect, app list rect, tray rect)
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT>> lastXamlRects =
+            new System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT>>();
+
         /// <summary>
         /// Measures the Windows 11 taskbar's app buttons and tray icons through UI Automation.
+        /// While the buttons can't be seen (UI Automation returns nothing while the Start menu is open), the last good measurement is reused,
+        /// as the legacy windows would shrink the region to a few icons.
         /// </summary>
         /// <returns>
         /// a bool indicating if the app list could be measured. trayRect is empty if no tray icons were found.
         /// </returns>
         public static bool TryGetXamlTaskbarRects(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
+        {
+            if (MeasureXamlTaskbarRects(taskbarHwnd, taskbarRect, isCentred, out appListRect, out trayRect))
+            {
+                lastXamlRects[taskbarHwnd] = Tuple.Create(taskbarRect, appListRect, trayRect);
+                return true;
+            }
+
+            if (lastXamlRects.TryGetValue(taskbarHwnd, out Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT> last) && last.Item1.Equals(taskbarRect))
+            {
+                appListRect = last.Item2;
+                trayRect = last.Item3;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool MeasureXamlTaskbarRects(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
         {
             appListRect = new LocalPInvoke.RECT();
             trayRect = new LocalPInvoke.RECT();
@@ -275,7 +298,7 @@ namespace RoundedTB
             }
             catch (Exception)
             {
-                // UI Automation can fail while Explorer restarts: fall back to the legacy windows
+                // UI Automation can fail while Explorer restarts
                 return false;
             }
         }
