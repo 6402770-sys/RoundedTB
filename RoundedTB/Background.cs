@@ -97,14 +97,14 @@ namespace RoundedTB
 
                         for (int current = 0; current < taskbars.Count; current++)
                         {
-                            if (taskbars[current].TaskbarHwnd == IntPtr.Zero || taskbars[current].AppListHwnd == IntPtr.Zero)
+                            if (taskbars[current].TaskbarHwnd == IntPtr.Zero || (taskbars[current].AppListHwnd == IntPtr.Zero && !Taskbar.UsesXamlTaskbar)) // On Windows 11 the legacy app list window can be missing; it's measured through UI Automation instead
                             {
                                 taskbars = Taskbar.GenerateTaskbarInfo();
                                 Debug.WriteLine("Regenerating taskbar info due to a missing handle");
                                 break;
                             }
                             // Get the latest quick details of this taskbar
-                            Types.Taskbar newTaskbar = Taskbar.GetQuickTaskbarRects(taskbars[current].TaskbarHwnd, taskbars[current].TrayHwnd, taskbars[current].AppListHwnd);
+                            Types.Taskbar newTaskbar = Taskbar.GetQuickTaskbarRects(taskbars[current].TaskbarHwnd, taskbars[current].TrayHwnd, taskbars[current].AppListHwnd, isCentred, settings.IsDynamic);
 
 
                             // If the taskbar's monitor has a maximised window, reset it so it's "filled"

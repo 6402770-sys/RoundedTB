@@ -7,6 +7,7 @@ using Microsoft.Win32;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Threading;
 using Newtonsoft.Json;
 
@@ -29,7 +30,12 @@ namespace RoundedTB
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"))
                 {
-                    if (key != null)
+                    // Windows only writes TaskbarAl once the user changes it; when missing, Windows 11 defaults to centred and Windows 10 to left
+                    if (key != null && key.GetValue("TaskbarAl") == null)
+                    {
+                        retVal = UsesXamlTaskbar;
+                    }
+                    else if (key != null)
                     {
                         int val = (int)key.GetValue("TaskbarAl");
 
@@ -115,11 +121,22 @@ namespace RoundedTB
         /// <returns>
         /// a partial Taskbar containing just rects and handles.
         /// </returns>
-        public static Types.Taskbar GetQuickTaskbarRects(IntPtr taskbarHwnd, IntPtr trayHwnd, IntPtr appListHwnd)
+        public static Types.Taskbar GetQuickTaskbarRects(IntPtr taskbarHwnd, IntPtr trayHwnd, IntPtr appListHwnd, bool isCentred, bool measureButtons)
         {
             LocalPInvoke.GetWindowRect(taskbarHwnd, out LocalPInvoke.RECT taskbarRectCheck);
             LocalPInvoke.GetWindowRect(trayHwnd, out LocalPInvoke.RECT trayRectCheck);
             LocalPInvoke.GetWindowRect(appListHwnd, out LocalPInvoke.RECT appListRectCheck);
+
+            // On the Windows 11 XAML taskbar the legacy windows above no longer match what's drawn, so measure the real buttons instead
+            // Only dynamic mode needs them, and UI Automation queries cost Explorer some work on every loop
+            if (measureButtons && TryGetXamlTaskbarRects(taskbarHwnd, taskbarRectCheck, isCentred, out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray))
+            {
+                appListRectCheck = xamlAppList;
+                if (xamlTray.Right > xamlTray.Left)
+                {
+                    trayRectCheck = xamlTray;
+                }
+            }
 
             return new Types.Taskbar()
             {
@@ -130,6 +147,137 @@ namespace RoundedTB
                 TrayRect = trayRectCheck,
                 AppListRect = appListRectCheck
             };
+        }
+
+        private static readonly Lazy<bool> isXamlTaskbar = new Lazy<bool>(() =>
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    return Convert.ToInt32(key.GetValue("CurrentBuild").ToString()) >= 21996;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        });
+
+        /// <summary>
+        /// True on Windows 11, where the taskbar is drawn with XAML and the legacy child windows can't be trusted for sizes.
+        /// </summary>
+        public static bool UsesXamlTaskbar => isXamlTaskbar.Value;
+
+        // Extra space, in logical pixels, kept on each side of the measured app buttons
+        private const int XamlAppListPadding = 4;
+
+        /// <summary>
+        /// Measures the Windows 11 taskbar's app buttons and tray icons through UI Automation.
+        /// </summary>
+        /// <returns>
+        /// a bool indicating if the app list could be measured. trayRect is empty if no tray icons were found.
+        /// </returns>
+        public static bool TryGetXamlTaskbarRects(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
+        {
+            appListRect = new LocalPInvoke.RECT();
+            trayRect = new LocalPInvoke.RECT();
+
+            if (!UsesXamlTaskbar || taskbarHwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(taskbarHwnd);
+                CacheRequest cacheRequest = new CacheRequest { AutomationElementMode = AutomationElementMode.None };
+                cacheRequest.Add(AutomationElement.ClassNameProperty);
+                cacheRequest.Add(AutomationElement.AutomationIdProperty);
+                cacheRequest.Add(AutomationElement.BoundingRectangleProperty);
+                cacheRequest.Add(AutomationElement.NativeWindowHandleProperty);
+
+                AutomationElementCollection elements;
+                using (cacheRequest.Activate())
+                {
+                    elements = root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
+                }
+
+                int taskbarWidth = taskbarRect.Right - taskbarRect.Left;
+                bool foundApps = false, foundTray = false;
+                double appLeft = 0, appRight = 0, trayLeft = 0, trayRight = 0;
+
+                foreach (AutomationElement element in elements)
+                {
+                    // Legacy windows (TrayNotifyWnd, MSTaskSwWClass...) have their own handle and stale sizes: only XAML elements are trusted
+                    if (element.Cached.NativeWindowHandle != 0)
+                    {
+                        continue;
+                    }
+
+                    Rect bounds = element.Cached.BoundingRectangle;
+                    if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Width >= taskbarWidth / 2.0)
+                    {
+                        continue; // Hidden elements and whole-taskbar containers
+                    }
+                    if (bounds.Right <= taskbarRect.Left || bounds.Left >= taskbarRect.Right)
+                    {
+                        continue; // Off this taskbar
+                    }
+
+                    string className = element.Cached.ClassName ?? "";
+                    string automationId = element.Cached.AutomationId ?? "";
+
+                    if (className.StartsWith("SystemTray."))
+                    {
+                        trayLeft = foundTray ? Math.Min(trayLeft, bounds.Left) : bounds.Left;
+                        trayRight = foundTray ? Math.Max(trayRight, bounds.Right) : bounds.Right;
+                        foundTray = true;
+                        continue;
+                    }
+
+                    // When centred, the widgets button sits alone at the far left and would stretch the region across the taskbar
+                    if (isCentred && (automationId == "WidgetsButton" || className.Contains("AugmentedEntryPoint")))
+                    {
+                        continue;
+                    }
+
+                    appLeft = foundApps ? Math.Min(appLeft, bounds.Left) : bounds.Left;
+                    appRight = foundApps ? Math.Max(appRight, bounds.Right) : bounds.Right;
+                    foundApps = true;
+                }
+
+                if (!foundApps)
+                {
+                    return false;
+                }
+
+                int padding = Convert.ToInt32(XamlAppListPadding * Convert.ToDouble(LocalPInvoke.GetDpiForWindow(taskbarHwnd)) / 96.00);
+                appListRect = new LocalPInvoke.RECT
+                {
+                    Left = Math.Max(taskbarRect.Left, Convert.ToInt32(Math.Floor(appLeft)) - padding),
+                    Top = taskbarRect.Top,
+                    Right = Math.Min(taskbarRect.Right, Convert.ToInt32(Math.Ceiling(appRight)) + padding),
+                    Bottom = taskbarRect.Bottom
+                };
+
+                if (foundTray)
+                {
+                    trayRect = new LocalPInvoke.RECT
+                    {
+                        Left = Convert.ToInt32(Math.Floor(trayLeft)),
+                        Top = taskbarRect.Top,
+                        Right = Math.Min(taskbarRect.Right, Convert.ToInt32(Math.Ceiling(trayRight))),
+                        Bottom = taskbarRect.Bottom
+                    };
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                // UI Automation can fail while Explorer restarts: fall back to the legacy windows
+                return false;
+            }
         }
 
         public static void ResetTaskbar(Types.Taskbar taskbar, Types.Settings settings)
@@ -276,7 +424,7 @@ namespace RoundedTB
                 if (settings.ShowTray && taskbar.TrayHwnd != IntPtr.Zero)
                 {
                     IntPtr trayRegion = LocalPInvoke.CreateRoundRectRgn(
-                        taskbar.TrayRect.Left - trayEffectiveRegion.Left,
+                        taskbar.TrayRect.Left - taskbar.TaskbarRect.Left - trayEffectiveRegion.Left, // Regions are relative to the taskbar window, not the screen
                         trayEffectiveRegion.Top,
                         trayEffectiveRegion.Width,
                         trayEffectiveRegion.Height,
@@ -409,6 +557,14 @@ namespace RoundedTB
             LocalPInvoke.GetWindowRect(hwndTray, out LocalPInvoke.RECT rectTray); // Get the RECT for the main taskbar's tray
             IntPtr hwndAppList = LocalPInvoke.FindWindowExA(LocalPInvoke.FindWindowExA(hwndMain, IntPtr.Zero, "ReBarWindow32", null), IntPtr.Zero, "MSTaskSwWClass", null); // Get the handle to the main taskbar's app list
             LocalPInvoke.GetWindowRect(hwndAppList, out LocalPInvoke.RECT rectAppList);// Get the RECT for the main taskbar's app list
+            if (TryGetXamlTaskbarRects(hwndMain, rectMain, CheckIfCentred(), out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray)) // Windows 11: measure the real buttons
+            {
+                rectAppList = xamlAppList;
+                if (xamlTray.Right > xamlTray.Left)
+                {
+                    rectTray = xamlTray;
+                }
+            }
 
             retVal.Add(new Types.Taskbar
             {
@@ -443,6 +599,10 @@ namespace RoundedTB
                     LocalPInvoke.GetWindowRect(hwndTray, out LocalPInvoke.RECT rectSecTray); // Get the RECT for this secondary taskbar's tray
                     IntPtr hwndSecAppList = LocalPInvoke.FindWindowExA(LocalPInvoke.FindWindowExA(hwndCurrent, IntPtr.Zero, "WorkerW", null), IntPtr.Zero, "MSTaskListWClass", null); // Get the handle to the main taskbar's app list
                     LocalPInvoke.GetWindowRect(hwndSecAppList, out LocalPInvoke.RECT rectSecAppList);// Get the RECT for this secondary taskbar's app list
+                    if (TryGetXamlTaskbarRects(hwndCurrent, rectCurrent, CheckIfCentred(), out LocalPInvoke.RECT xamlSecAppList, out _)) // Windows 11: measure the real buttons
+                    {
+                        rectSecAppList = xamlSecAppList;
+                    }
                     retVal.Add(new Types.Taskbar
                     {
                         TaskbarHwnd = hwndCurrent,
