@@ -123,6 +123,14 @@ namespace RoundedTB
             taskbarThread.WorkerSupportsCancellation = true;
             taskbarThread.WorkerReportsProgress = true;
             taskbarThread.DoWork +=background.DoWork;
+            taskbarThread.RunWorkerCompleted += (s, e) =>
+            {
+                // The taskbar loop only ends on its own when an exception escapes it: the taskbar would then stop updating silently
+                if (e.Error != null)
+                {
+                    App.LogCrash("Taskbar loop stopped", e.Error);
+                }
+            };
 
             // Load settings into memory/UI
             interaction.FileSystem();

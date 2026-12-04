@@ -17,6 +17,8 @@ namespace RoundedTB
 
         // Loops (about 100 ms each) a failed Windows 11 button measurement is tolerated before the full taskbar is shown instead
         const int MeasureFailuresBeforeFallback = 5;
+        // Same, when UI Automation answers but shows no buttons (seen while the session is locked): wait longer, but never keep an old shape forever
+        const int HiddenFailuresBeforeFallback = 100;
         // Loops a smaller app list must be measured in a row before the taskbar shrinks to it
         const int ShrinkConfirmations = 3;
 
@@ -145,7 +147,7 @@ namespace RoundedTB
                                 }
                             }
 
-                            // Windows 11 buttons couldn't be measured: keep the current shape. While the Start menu hides them that's all; if UI Automation fails or stalls, show the whole taskbar after a moment so no new button is ever cut off
+                            // Windows 11 buttons couldn't be measured: keep the current shape for a moment, then show the whole taskbar so no new button is ever cut off (sooner if UI Automation errors or stalls)
                             if (measureFailed)
                             {
                                 taskbars[current].MeasureFailures++;
@@ -153,7 +155,8 @@ namespace RoundedTB
                                 {
                                     mw.interaction.AddLog($"Taskbar: {current} - Couldn't measure the buttons: {Taskbar.LastXamlError}");
                                 }
-                                if (!Taskbar.LastXamlButtonsHidden && taskbars[current].MeasureFailures >= MeasureFailuresBeforeFallback && !taskbars[current].MeasureFallback)
+                                int failuresBeforeFallback = Taskbar.LastXamlButtonsHidden ? HiddenFailuresBeforeFallback : MeasureFailuresBeforeFallback;
+                                if (taskbars[current].MeasureFailures >= failuresBeforeFallback && !taskbars[current].MeasureFallback)
                                 {
                                     taskbars[current].TaskbarRect = newTaskbar.TaskbarRect;
                                     Taskbar.UpdateSimpleTaskbar(taskbars[current], settings);

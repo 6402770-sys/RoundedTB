@@ -192,7 +192,7 @@ namespace RoundedTB
         public static string LastXamlError { get; private set; }
 
         /// <summary>
-        /// True when the last measurement failed only because the buttons are hidden, as they are while the Start menu is open: the taskbar keeps its shape then.
+        /// True when the last measurement failed only because UI Automation showed no buttons (as while the session is locked), rather than an error or a stall.
         /// </summary>
         public static bool LastXamlButtonsHidden { get; private set; }
 
