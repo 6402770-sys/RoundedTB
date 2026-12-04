@@ -22,6 +22,10 @@ namespace RoundedTB
             public bool Ignored { get; set; } // Specifies if the taskbar should be ignored when applying changes
             public bool TrayHidden { get; set; } // Specifies if the tray is currently hidden by RTB on this taskbar
             public int AppListWidth { get; set; } // Specifies the width of the app list
+            public int MeasureFailures { get; set; } // Consecutive loops in which the Windows 11 buttons couldn't be measured
+            public bool MeasureFallback { get; set; } // Specifies if the full taskbar is shown because the buttons couldn't be measured for a while
+            public int PendingShrinkRight { get; set; } // A smaller app list edge waiting to be confirmed before the taskbar shrinks
+            public int PendingShrinkCount { get; set; } // Consecutive loops PendingShrinkRight has been measured
             public TaskbarEffect TaskbarEffectWindow { get; set; }
             
         }

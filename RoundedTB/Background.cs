@@ -15,6 +15,11 @@ namespace RoundedTB
         bool redrawOverride = false;
         int infrequentCount = 0;
 
+        // Loops (about 100 ms each) a failed Windows 11 button measurement is tolerated before the full taskbar is shown instead
+        const int MeasureFailuresBeforeFallback = 5;
+        // Loops a smaller app list must be measured in a row before the taskbar shrinks to it
+        const int ShrinkConfirmations = 3;
+
         public Background()
         {
             mw = (MainWindow)Application.Current.MainWindow;
@@ -104,7 +109,7 @@ namespace RoundedTB
                                 break;
                             }
                             // Get the latest quick details of this taskbar
-                            Types.Taskbar newTaskbar = Taskbar.GetQuickTaskbarRects(taskbars[current].TaskbarHwnd, taskbars[current].TrayHwnd, taskbars[current].AppListHwnd, isCentred, settings.IsDynamic);
+                            Types.Taskbar newTaskbar = Taskbar.GetQuickTaskbarRects(taskbars[current].TaskbarHwnd, taskbars[current].TrayHwnd, taskbars[current].AppListHwnd, isCentred, settings.IsDynamic, out bool measureFailed);
 
 
                             // If the taskbar's monitor has a maximised window, reset it so it's "filled"
@@ -139,6 +144,54 @@ namespace RoundedTB
 
                                 }
                             }
+
+                            // Windows 11 buttons couldn't be measured: keep the current shape. While the Start menu hides them that's all; if UI Automation fails or stalls, show the whole taskbar after a moment so no new button is ever cut off
+                            if (measureFailed)
+                            {
+                                taskbars[current].MeasureFailures++;
+                                if (taskbars[current].MeasureFailures == 1)
+                                {
+                                    mw.interaction.AddLog($"Taskbar: {current} - Couldn't measure the buttons: {Taskbar.LastXamlError}");
+                                }
+                                if (!Taskbar.LastXamlButtonsHidden && taskbars[current].MeasureFailures >= MeasureFailuresBeforeFallback && !taskbars[current].MeasureFallback)
+                                {
+                                    taskbars[current].TaskbarRect = newTaskbar.TaskbarRect;
+                                    Taskbar.UpdateSimpleTaskbar(taskbars[current], settings);
+                                    taskbars[current].MeasureFallback = true;
+                                    mw.interaction.AddLog($"Taskbar: {current} - Showing the full taskbar until the buttons can be measured again");
+                                }
+                                continue;
+                            }
+                            if (taskbars[current].MeasureFailures > 0)
+                            {
+                                mw.interaction.AddLog($"Taskbar: {current} - Buttons measured again after {taskbars[current].MeasureFailures} failed attempts");
+                                taskbars[current].MeasureFailures = 0;
+                                if (taskbars[current].MeasureFallback)
+                                {
+                                    taskbars[current].MeasureFallback = false;
+                                    taskbars[current].Ignored = true; // Force the dynamic shape back
+                                }
+                            }
+
+                            // While an app opens or closes, Windows 11 animates the buttons and a query can catch them half-way: grow at once, but only shrink once the smaller size holds
+                            if (Taskbar.UsesXamlTaskbar && settings.IsDynamic && !taskbars[current].Ignored && newTaskbar.AppListRect.Right < taskbars[current].AppListRect.Right)
+                            {
+                                if (newTaskbar.AppListRect.Right != taskbars[current].PendingShrinkRight)
+                                {
+                                    taskbars[current].PendingShrinkRight = newTaskbar.AppListRect.Right;
+                                    taskbars[current].PendingShrinkCount = 1;
+                                }
+                                else
+                                {
+                                    taskbars[current].PendingShrinkCount++;
+                                }
+                                if (taskbars[current].PendingShrinkCount < ShrinkConfirmations)
+                                {
+                                    continue;
+                                }
+                            }
+                            taskbars[current].PendingShrinkRight = 0;
+                            taskbars[current].PendingShrinkCount = 0;
 
 
                             // If the taskbar's overall rect has changed, update it. If it's simple, just update. If it's dynamic, check it's a valid change, then update it.

@@ -121,20 +121,29 @@ namespace RoundedTB
         /// <returns>
         /// a partial Taskbar containing just rects and handles.
         /// </returns>
-        public static Types.Taskbar GetQuickTaskbarRects(IntPtr taskbarHwnd, IntPtr trayHwnd, IntPtr appListHwnd, bool isCentred, bool measureButtons)
+        public static Types.Taskbar GetQuickTaskbarRects(IntPtr taskbarHwnd, IntPtr trayHwnd, IntPtr appListHwnd, bool isCentred, bool measureButtons, out bool measureFailed)
         {
+            measureFailed = false;
             LocalPInvoke.GetWindowRect(taskbarHwnd, out LocalPInvoke.RECT taskbarRectCheck);
             LocalPInvoke.GetWindowRect(trayHwnd, out LocalPInvoke.RECT trayRectCheck);
             LocalPInvoke.GetWindowRect(appListHwnd, out LocalPInvoke.RECT appListRectCheck);
 
             // On the Windows 11 XAML taskbar the legacy windows above no longer match what's drawn, so measure the real buttons instead
             // Only dynamic mode needs them, and UI Automation queries cost Explorer some work on every loop
-            if (measureButtons && TryGetXamlTaskbarRects(taskbarHwnd, taskbarRectCheck, isCentred, out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray))
+            if (measureButtons && UsesXamlTaskbar)
             {
-                appListRectCheck = xamlAppList;
-                if (xamlTray.Right > xamlTray.Left)
+                if (TryGetXamlTaskbarRectsTimed(taskbarHwnd, taskbarRectCheck, isCentred, out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray))
                 {
-                    trayRectCheck = xamlTray;
+                    appListRectCheck = xamlAppList;
+                    if (xamlTray.Right > xamlTray.Left)
+                    {
+                        trayRectCheck = xamlTray;
+                    }
+                }
+                else
+                {
+                    // The legacy app list window is stale on Windows 11 (it only spans a few buttons), so its size must never be applied
+                    measureFailed = true;
                 }
             }
 
@@ -172,36 +181,75 @@ namespace RoundedTB
         // Extra space, in logical pixels, kept on each side of the measured app buttons
         private const int XamlAppListPadding = 4;
 
-        // Last good measurement of each taskbar (taskbar rect, app list rect, tray rect)
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT>> lastXamlRects =
-            new System.Collections.Concurrent.ConcurrentDictionary<IntPtr, Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT>>();
+        // A normal query takes under 20 ms; Explorer can stall UI Automation (e.g. while an elevation prompt is up), and the loop must not freeze with it
+        private const int XamlMeasureTimeoutMs = 500;
+        private static readonly object xamlMeasureLock = new object();
+        private static Task stalledXamlMeasure;
+
+        /// <summary>
+        /// Why the last UI Automation measurement failed, for the log. Null once a measurement succeeds.
+        /// </summary>
+        public static string LastXamlError { get; private set; }
+
+        /// <summary>
+        /// True when the last measurement failed only because the buttons are hidden, as they are while the Start menu is open: the taskbar keeps its shape then.
+        /// </summary>
+        public static bool LastXamlButtonsHidden { get; private set; }
+
+        /// <summary>
+        /// Runs TryGetXamlTaskbarRects with a time limit, so a stalled UI Automation call can't freeze the taskbar loop.
+        /// </summary>
+        /// <returns>
+        /// a bool indicating if the app list could be measured in time.
+        /// </returns>
+        public static bool TryGetXamlTaskbarRectsTimed(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
+        {
+            appListRect = new LocalPInvoke.RECT();
+            trayRect = new LocalPInvoke.RECT();
+
+            LastXamlButtonsHidden = false;
+            Task<Tuple<bool, LocalPInvoke.RECT, LocalPInvoke.RECT>> measure;
+            lock (xamlMeasureLock)
+            {
+                // Don't pile up queries behind one that is still stuck
+                if (stalledXamlMeasure != null && !stalledXamlMeasure.IsCompleted)
+                {
+                    LastXamlError = "UI Automation is still stuck on an earlier query";
+                    return false;
+                }
+                stalledXamlMeasure = null;
+
+                measure = Task.Run(() =>
+                {
+                    bool ok = TryGetXamlTaskbarRects(taskbarHwnd, taskbarRect, isCentred, out LocalPInvoke.RECT a, out LocalPInvoke.RECT t);
+                    return Tuple.Create(ok, a, t);
+                });
+
+                if (!measure.Wait(XamlMeasureTimeoutMs))
+                {
+                    stalledXamlMeasure = measure;
+                    LastXamlError = $"UI Automation took longer than {XamlMeasureTimeoutMs} ms";
+                    return false;
+                }
+            }
+
+            if (!measure.Result.Item1)
+            {
+                return false;
+            }
+            appListRect = measure.Result.Item2;
+            trayRect = measure.Result.Item3;
+            LastXamlError = null;
+            return true;
+        }
 
         /// <summary>
         /// Measures the Windows 11 taskbar's app buttons and tray icons through UI Automation.
-        /// While the buttons can't be seen (UI Automation returns nothing while the Start menu is open), the last good measurement is reused,
-        /// as the legacy windows would shrink the region to a few icons.
         /// </summary>
         /// <returns>
         /// a bool indicating if the app list could be measured. trayRect is empty if no tray icons were found.
         /// </returns>
         public static bool TryGetXamlTaskbarRects(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
-        {
-            if (MeasureXamlTaskbarRects(taskbarHwnd, taskbarRect, isCentred, out appListRect, out trayRect))
-            {
-                lastXamlRects[taskbarHwnd] = Tuple.Create(taskbarRect, appListRect, trayRect);
-                return true;
-            }
-
-            if (lastXamlRects.TryGetValue(taskbarHwnd, out Tuple<LocalPInvoke.RECT, LocalPInvoke.RECT, LocalPInvoke.RECT> last) && last.Item1.Equals(taskbarRect))
-            {
-                appListRect = last.Item2;
-                trayRect = last.Item3;
-                return true;
-            }
-            return false;
-        }
-
-        private static bool MeasureXamlTaskbarRects(IntPtr taskbarHwnd, LocalPInvoke.RECT taskbarRect, bool isCentred, out LocalPInvoke.RECT appListRect, out LocalPInvoke.RECT trayRect)
         {
             appListRect = new LocalPInvoke.RECT();
             trayRect = new LocalPInvoke.RECT();
@@ -272,7 +320,15 @@ namespace RoundedTB
 
                 if (!foundApps)
                 {
+                    LastXamlError = "UI Automation returned no taskbar buttons";
+                    LastXamlButtonsHidden = true;
                     return false;
+                }
+
+                // A centred list is symmetric around the taskbar's middle: if the query caught the buttons mid-animation or only partly, the side that reaches further wins
+                if (isCentred)
+                {
+                    appRight = Math.Max(appRight, taskbarRect.Left + taskbarRect.Right - appLeft);
                 }
 
                 int padding = Convert.ToInt32(XamlAppListPadding * Convert.ToDouble(LocalPInvoke.GetDpiForWindow(taskbarHwnd)) / 96.00);
@@ -296,9 +352,10 @@ namespace RoundedTB
                 }
                 return true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // UI Automation can fail while Explorer restarts
+                // UI Automation can fail while Explorer restarts or while the buttons are being rebuilt
+                LastXamlError = $"{ex.GetType().Name}: {ex.Message}";
                 return false;
             }
         }
@@ -580,7 +637,7 @@ namespace RoundedTB
             LocalPInvoke.GetWindowRect(hwndTray, out LocalPInvoke.RECT rectTray); // Get the RECT for the main taskbar's tray
             IntPtr hwndAppList = LocalPInvoke.FindWindowExA(LocalPInvoke.FindWindowExA(hwndMain, IntPtr.Zero, "ReBarWindow32", null), IntPtr.Zero, "MSTaskSwWClass", null); // Get the handle to the main taskbar's app list
             LocalPInvoke.GetWindowRect(hwndAppList, out LocalPInvoke.RECT rectAppList);// Get the RECT for the main taskbar's app list
-            if (TryGetXamlTaskbarRects(hwndMain, rectMain, CheckIfCentred(), out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray)) // Windows 11: measure the real buttons
+            if (TryGetXamlTaskbarRectsTimed(hwndMain, rectMain, CheckIfCentred(), out LocalPInvoke.RECT xamlAppList, out LocalPInvoke.RECT xamlTray)) // Windows 11: measure the real buttons
             {
                 rectAppList = xamlAppList;
                 if (xamlTray.Right > xamlTray.Left)
@@ -622,7 +679,7 @@ namespace RoundedTB
                     LocalPInvoke.GetWindowRect(hwndTray, out LocalPInvoke.RECT rectSecTray); // Get the RECT for this secondary taskbar's tray
                     IntPtr hwndSecAppList = LocalPInvoke.FindWindowExA(LocalPInvoke.FindWindowExA(hwndCurrent, IntPtr.Zero, "WorkerW", null), IntPtr.Zero, "MSTaskListWClass", null); // Get the handle to the main taskbar's app list
                     LocalPInvoke.GetWindowRect(hwndSecAppList, out LocalPInvoke.RECT rectSecAppList);// Get the RECT for this secondary taskbar's app list
-                    if (TryGetXamlTaskbarRects(hwndCurrent, rectCurrent, CheckIfCentred(), out LocalPInvoke.RECT xamlSecAppList, out _)) // Windows 11: measure the real buttons
+                    if (TryGetXamlTaskbarRectsTimed(hwndCurrent, rectCurrent, CheckIfCentred(), out LocalPInvoke.RECT xamlSecAppList, out _)) // Windows 11: measure the real buttons
                     {
                         rectSecAppList = xamlSecAppList;
                     }
